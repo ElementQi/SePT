@@ -39,6 +39,7 @@ from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.fs import copy_to_local
 from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
+from recipe.sept.prompt_profiles import apply_prompt_profile
 from recipe.sept.tau_sweep import (
     _load_tokenizer_with_fallback,
     _resolve_tau_values,
@@ -80,6 +81,7 @@ class TaskRunner:
             local_path = copy_to_local(config.model.path, use_shm=config.model.get("use_shm", False))
             tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
 
+        apply_prompt_profile(tokenizer, config.data.get("model_profile"))
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(ActorRolloutRefWorker), config=config, role="rollout")
         resource_pool = RayResourcePool(
             process_on_nodes=[config.trainer.n_gpus_per_node] * config.trainer.nnodes,

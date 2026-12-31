@@ -9,7 +9,7 @@ launch_example python3 -m recipe.sept.generate_solutions \
     "trainer.n_gpus_per_node=$N_GPUS" \
     "data.path=\"$TRAIN_FILE\"" \
     "data.output_dir=\"$SOLUTIONS_DIR\"" \
-    data.prompt_key=prompt \
+    "${profile_args[@]}" data.prompt_key=prompt \
     data.return_raw_chat=True \
     data.n_samples=1 \
     data.filter_overlong_prompts=True \

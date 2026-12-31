@@ -41,8 +41,8 @@ def _response_mask(batch, multi_turn):
     return batch[key][:, -batch["responses"].size(1):]
 
 
-def _aggregate(values, mask, mode):
-    if mode == "token-mean":
+def _aggregate(values, mask, mode, global_mean):
+    if global_mean:
         # Keep the numerator even for an entirely masked microbatch.
         dtype = torch.promote_types(values.dtype, torch.float32)
         return (values * mask).sum(dtype=dtype)
@@ -61,13 +61,17 @@ class SePTDataParallelPPOActor(DataParallelPPOActor):
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         multi_turn = data.meta_info.get("multi_turn", False)
         loss_agg_mode = self.config.loss_agg_mode
-        token_mean = loss_agg_mode == "token-mean"
+        scope = self.config.get("token_mean_scope", "minibatch")
+        if scope not in {"minibatch", "microbatch"}:
+            raise ValueError(f"Unsupported token_mean_scope: {scope}")
+        # Local normalization uses verl's masked mean before gradient accumulation.
+        global_mean = loss_agg_mode == "token-mean" and scope == "minibatch"
         policy_loss_type = str(self.config.get("policy_loss_type", "cross_entropy")).lower()
         if policy_loss_type not in {"cross_entropy", "entropy_minimization"}:
             raise ValueError(f"Unsupported policy_loss_type: {policy_loss_type}")
         calculate_entropy = policy_loss_type == "entropy_minimization"
         entropy_loss_coeff = float(self.config.get("entropy_loss_coeff", 1.0))
-        dp_size = dist.get_world_size(self.dp_group) if token_mean and dist.is_initialized() else 1
+        dp_size = dist.get_world_size(self.dp_group) if global_mean and dist.is_initialized() else 1
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
         if multi_turn:
@@ -89,7 +93,7 @@ class SePTDataParallelPPOActor(DataParallelPPOActor):
         metrics = {}
         for _ in range(self.config.ppo_epochs):
             for mini_batch in dataloader:
-                if token_mean:
+                if global_mean:
                     tensors = mini_batch.batch if has_multi_modal_inputs else mini_batch
                     token_count = _response_mask(tensors, multi_turn).sum(dtype=torch.int64).to(get_device_id())
                     if dp_size > 1:
@@ -121,11 +125,11 @@ class SePTDataParallelPPOActor(DataParallelPPOActor):
                     response_mask = _response_mask(data, multi_turn)
                     entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy)
 
-                    cross_entropy_loss = _aggregate(-log_prob, response_mask, loss_agg_mode)
+                    cross_entropy_loss = _aggregate(-log_prob, response_mask, loss_agg_mode, global_mean)
                     policy_loss = cross_entropy_loss
                     values = {"actor/cross_entropy_loss": cross_entropy_loss.detach()}
                     if calculate_entropy:
-                        entropy_loss = _aggregate(entropy, response_mask, loss_agg_mode)
+                        entropy_loss = _aggregate(entropy, response_mask, loss_agg_mode, global_mean)
                         policy_loss = entropy_loss * entropy_loss_coeff
                         values["actor/entropy_loss"] = entropy_loss.detach()
 
@@ -133,17 +137,17 @@ class SePTDataParallelPPOActor(DataParallelPPOActor):
                         ref_log_prob = data["ref_log_prob"]
                         # compute kl loss
                         kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type)
-                        kl_loss = _aggregate(kld, response_mask, loss_agg_mode)
+                        kl_loss = _aggregate(kld, response_mask, loss_agg_mode, global_mean)
                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
-                        if token_mean:
+                        if global_mean:
                             values["actor/kl_loss"] = kl_loss.detach()
                         else:
                             metrics["actor/kl_loss"] = kl_loss.detach().item()
                         metrics["actor/kl_coef"] = self.config.kl_loss_coef
 
                     values["actor/pg_loss"] = policy_loss.detach()
-                    if token_mean:
-                        # Eq. 2 uses global token counts. Cancel FSDP's gradient averaging.
+                    if global_mean:
+                        # Use one denominator across ranks and cancel FSDP's gradient averaging.
                         loss = dp_size * compute_global_token_mean_nll(policy_loss, global_tokens)
                         for key, value in values.items():
                             metric_sums[key] = metric_sums.get(key, 0) + value
@@ -153,13 +157,13 @@ class SePTDataParallelPPOActor(DataParallelPPOActor):
                         loss = policy_loss / self.gradient_accumulation
                     loss.backward()
 
-                    if not token_mean:
+                    if not global_mean:
                         num_tokens = response_mask.sum()
                         nll = -(log_prob.detach() * response_mask).sum()
                         values["actor/perplexity"] = (nll / num_tokens).exp() if num_tokens > 0 else nll.new_zeros(())
                         append_to_dict(metrics, {key: value.item() for key, value in values.items()})
 
-                if token_mean:
+                if global_mean:
                     # Log one global mean per update, independent of the microbatch partition.
                     totals = torch.stack(list(metric_sums.values()))
                     if dp_size > 1:

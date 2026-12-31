@@ -5,7 +5,10 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to a local path or HuggingFace model ID}"
 MODEL_PATH="${MODEL_PATH%/}"
-DATA_DIR="${DATA_DIR:-data}"
+defaults=$(python3 -m recipe.sept.prompt_profiles "$MODEL_PATH" "${MODEL_PROFILE:-auto}")
+read -r profile data_dir start_tau answer_format <<< "$defaults"
+DATA_DIR="${DATA_DIR:-$data_dir}"
+profile_args=("++data.model_profile=$profile")
 OUTPUT_DIR="${OUTPUT_DIR:-outputs}"
 N_GPUS="${N_GPUS:-8}"
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-4}"
@@ -58,7 +61,7 @@ run_dsr() {
     local module=$1
     shift
     launch_example python3 -m "$module" \
-        "${training_args[@]}" \
+        "${training_args[@]}" "${profile_args[@]}" \
         "data.train_files=\"$TRAIN_FILE\"" \
         "data.val_files=$VAL_FILES" \
         "data.train_batch_size=${TRAIN_BATCH_SIZE:-128}" \

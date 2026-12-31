@@ -34,6 +34,7 @@ from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from recipe.sept.core_utils import build_temperature_grid
+from recipe.sept.math_scoring import apply_math_profile
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
@@ -104,6 +105,7 @@ class TaskRunner:
         else:
             local_path = copy_to_local(config.model.path, use_shm=config.model.get("use_shm", False))
             tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+        apply_math_profile(config, tokenizer)
 
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(ActorRolloutRefWorker), config=config, role="rollout")
         resource_pool = RayResourcePool(process_on_nodes=[config.trainer.n_gpus_per_node] * config.trainer.nnodes, use_gpu=True, max_colocate_count=1)

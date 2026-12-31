@@ -17,6 +17,7 @@ import os
 import hydra
 import ray
 
+from recipe.sept.math_scoring import apply_math_profile
 from recipe.sept.sept_trainer import RaySePTTrainer
 
 
@@ -28,7 +29,11 @@ def _reward_functions(config, tokenizer):
         return load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {}))
 
     training = make_manager() if config.trainer.get("enable_train_reward", False) else None
-    if not config.trainer.get("val_before_train", True) and config.trainer.test_freq <= 0:
+    if not (
+        config.trainer.get("val_only", False)
+        or config.trainer.get("val_before_train", True)
+        or config.trainer.test_freq > 0
+    ):
         return training, None
 
     validation = None
@@ -91,6 +96,9 @@ class TaskRunner:
         trust_remote_code = config.data.get("trust_remote_code", False)
         tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         processor = hf_processor(local_path, use_fast=True)  # used for multimodal LLM, could be none
+        if processor is not None and config.data.get("model_profile"):
+            raise ValueError("Math prompt profiles require a text-only checkpoint")
+        apply_math_profile(config, tokenizer)
 
         # define worker classes
         if config.actor_rollout_ref.actor.strategy in ["fsdp", "fsdp2"]:

@@ -9,9 +9,13 @@ SOLUTIONS_FILE="${SOLUTIONS_FILE:-$SOLUTIONS_DIR/solutions_tau${tau_tag}.parquet
 # Set VAL_FILE to held-out pairs to measure out-of-sample loss.
 VAL_FILE="${VAL_FILE:-$SOLUTIONS_FILE}"
 
+if [[ $profile != null ]]; then
+    profile_args+=("data.custom_cls.path=$PWD/recipe/sept/profile_datasets.py" data.custom_cls.name=MathSFTDataset)
+fi
+
 launch_example torchrun --standalone --nnodes=1 --nproc_per_node="$N_GPUS" \
     -m verl.trainer.fsdp_sft_trainer \
-    "${training_args[@]}" \
+    "${training_args[@]}" "${profile_args[@]}" \
     "data.train_files=\"$SOLUTIONS_FILE\"" \
     "data.val_files=\"$VAL_FILE\"" \
     data.prompt_key=prompt \

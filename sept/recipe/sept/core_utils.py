@@ -80,13 +80,13 @@ def _profile(family, start, prompt_role, answer_format="boxed", template="native
 MODEL_PROFILES = {
     "Gemma4-E4B-IT": _profile("Gemma4", 1.5, "user", template="native_text_only"),
     "Gemma4-E2B-IT": _profile("Gemma4", 1.6, "user", template="native_text_only"),
-    "Qwen2.5-7B": _profile("Qwen", 0.9, "system"),
+    "Qwen2.5-7B": _profile("Qwen", 0.9, "system", template="qwen_math"),
     "Qwen2.5-7B-Instruct": _profile("Qwen", 0.9, "user", template="keep_system_message"),
     "Qwen2.5-Math-7B": _profile("Qwen", 0.6, "system"),
     "Qwen3-8B-Base": _profile("Qwen", 0.9, "user"),
     "Llama-3.1-8B": _profile("Llama", 0.9, "user", "unrestricted", "simplerlzoo"),
     "Llama-3.1-8B-Instruct": _profile("Llama", 0.9, "system", template="omit_date_and_knowledge_cutoff"),
     "DeepSeek-Math-7B": _profile("DeepSeek", 0.9, "user", "unrestricted", "simplerlzoo"),
-    "DeepSeek-Math-7B-Instruct": _profile("DeepSeek", 0.6, "system"),
+    "DeepSeek-Math-7B-Instruct": _profile("DeepSeek", 0.6, "system", template="deepseek_math"),
     "Phi-4-mini-Instruct": _profile("Phi", 0.9, "user"),
 }

@@ -3,6 +3,13 @@
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/_common.sh"
 
+if [[ $profile != null ]]; then
+    profile_args+=("data.custom_cls.path=$PWD/recipe/sept/profile_datasets.py" data.custom_cls.name=MathRLDataset)
+fi
+if [[ $answer_format == unrestricted ]]; then
+    profile_args+=("custom_reward_function.path=$PWD/recipe/sept/math_scoring.py" custom_reward_function.name=compute_score)
+fi
+
 run_dsr verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \

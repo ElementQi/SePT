@@ -24,6 +24,7 @@ import ray
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from recipe.sept.math_scoring import apply_math_profile
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.trainer.ppo.reward import load_reward_manager
 from verl.utils.dataset.rl_dataset import collate_fn
@@ -71,6 +72,7 @@ class TaskRunner:
         
         # Load tokenizer with fallback options including checkpoint directories
         tokenizer = _load_tokenizer_with_fallback(config, run_dir, first_ckpt_path)
+        apply_math_profile(config, tokenizer)
 
         # Ensure config.model.path points to a valid HuggingFace model directory for initialization
         # (not the FSDP checkpoint directory which contains only sharded .pt files)

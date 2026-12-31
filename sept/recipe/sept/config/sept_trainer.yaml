@@ -22,6 +22,8 @@ actor_rollout_ref:
 
     # Policy objective for SePT updates. Options: cross_entropy, entropy_minimization
     policy_loss_type: cross_entropy
+    # Normalize once per optimizer update or within each local microbatch.
+    token_mean_scope: minibatch
 
     # Coefficient applied to the aggregated entropy loss when entropy minimization is enabled
     entropy_loss_coeff: 1.0

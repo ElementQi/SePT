@@ -13,7 +13,7 @@ launch_example python3 -m recipe.sept.tau_sweep \
     "eval.tau_range.end=${END_TAU:-1.6}" \
     "eval.tau_range.step=${STEP_TAU:-0.1}" \
     "data.val_files=$VAL_FILES" \
-    data.prompt_key=prompt \
+    "${profile_args[@]}" data.prompt_key=prompt \
     "data.n_samples=${N_SAMPLES:-32}" \
     "data.batch_size=${BATCH_SIZE:-256}" \
     "++data.max_prompt_length=$MAX_PROMPT_LENGTH" \
