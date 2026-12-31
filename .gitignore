@@ -136,6 +136,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -206,10 +208,21 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-outputs
-logs
+# Experiment outputs and local tracking data (including under sept/)
+outputs/
+logs/
+saves/
+checkpoints/
+swanlog/
+wandb/
+*.swanlab
+pytorch-errorfile-*.pickle
 *.out
+
+# Keep public examples visible while excluding local launchers.
 *.sh
 !sept/examples/*.sh
-.vscode
-saves
+*_test.sh
+*_local.sh
+*_private.sh
+.vscode/
