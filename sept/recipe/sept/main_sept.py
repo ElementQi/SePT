@@ -16,8 +16,10 @@ import os
 
 import hydra
 import ray
+from omegaconf import OmegaConf
 
 from recipe.sept.math_scoring import apply_math_profile
+from recipe.sept.resume import check_run_recipe
 from recipe.sept.sept_trainer import RaySePTTrainer
 
 
@@ -53,6 +55,7 @@ def main(config):
 
 
 def run_ppo(config) -> None:
+    check_run_recipe(OmegaConf.to_container(config, resolve=True))
     # isolation, will solve in the future
     os.environ["ENSURE_CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     if not ray.is_initialized():
@@ -80,8 +83,6 @@ class TaskRunner:
         # print initial config
         from pprint import pprint
 
-        from omegaconf import OmegaConf
-
         from verl.utils.fs import copy_to_local
 
         pprint(OmegaConf.to_container(config, resolve=True))
@@ -104,8 +105,8 @@ class TaskRunner:
         if config.actor_rollout_ref.actor.strategy in ["fsdp", "fsdp2"]:
             assert config.actor_rollout_ref.actor.strategy == config.critic.strategy
             from recipe.sept.fsdp_workers import SePTRolloutRefWorker
-            from verl.workers.fsdp_workers import ActorRolloutRefWorker
             from verl.single_controller.ray import RayWorkerGroup
+            from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
             ray_worker_group_cls = RayWorkerGroup
 

@@ -88,6 +88,8 @@ python -m pip install -e ./sept --no-deps --no-build-isolation
 
 The following example uses Qwen2.5-Math-7B. To run another model in the table below, change `MODEL_PATH`. The launcher selects its [prompt, answer verifier and sampling schedule](sept/recipe/sept/core_utils.py) for training and evaluation. Use a fresh `RUN_ID` for each experiment. Reuse it with the same settings to resume an interrupted run.
 
+Set `OUTPUT_DIR` on a volume with about 2 TB free for a 7B run. The default saves all 18 candidate checkpoints and the final training state, including optimizer shards.
+
 ```bash
 export MODEL_PATH=Qwen/Qwen2.5-Math-7B
 export RUN_ID=qwen-math-dsr
@@ -136,7 +138,7 @@ The [Gemma4 launcher](sept/GEMMA4.md) loads the text weights directly and append
 
 ### Controls and additional launchers
 
-Run these examples with the matching model and a new run ID.
+Use a new run ID per experiment. For a matched comparison, set `TABLE1_RECIPE` to the same value for SePT and the first three controls below. All four launchers default to `0`.
 
 | Command | Experiment |
 | :--- | :--- |

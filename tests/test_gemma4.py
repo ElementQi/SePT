@@ -85,8 +85,12 @@ def test_gemma4_train_resume_eval(tmp_path, monkeypatch):
     resumed = run("resumed", 1)
     initial = resumed / "global_step_1/metrics.json"
     stamp = initial.stat().st_mtime_ns
+    stale = resumed / "global_step_2/metrics.json"
+    stale.parent.mkdir()
+    stale.write_text('{"avg": -1}')
     run("resumed", 2)
     assert initial.stat().st_mtime_ns == stamp
+    assert stale.read_bytes() == (full / "global_step_2/metrics.json").read_bytes()
     actor = Path("global_step_2/actor")
     assert (full / actor / "model.safetensors").read_bytes() == (resumed / actor / "model.safetensors").read_bytes()
     result = run("eval", 2, resumed / actor, "eval")

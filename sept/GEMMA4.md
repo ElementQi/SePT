@@ -48,7 +48,8 @@ the repeated runs. Set `TOTAL_STEPS=942` for three full epochs on DeepScaleR.
 Each check uses 32 draws per question at temperature 1 with full-vocabulary
 sampling and a 3,072-token limit. The launcher evaluates every 25 rounds and
 at the final round, then writes the earliest round with the highest six-benchmark AVG to
-`selected_step.txt`. Reuse the same command and run ID after an interruption.
+`selected_step.txt`. After the first checkpoint, reuse the same command and
+run ID to resume. If training stopped before that checkpoint, start a new run ID.
 The latest actor and `latest.pt` restore model, optimizer, random states,
 question order and round. The round determines the learning rate and
 sampling temperature.

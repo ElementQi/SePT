@@ -5,7 +5,6 @@ import json
 import os
 import runpy
 from datetime import timedelta
-from hashlib import sha256
 from pathlib import Path
 from statistics import mean
 
@@ -25,8 +24,9 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from .core_utils import MODEL_PROFILES, compute_global_token_mean_nll, compute_source_temperature, unbiased_pass_at_k
 from .prompt_profiles import BOXED as INSTRUCTION
+from .resume import data_digest
+from .select_checkpoint import BENCHMARKS
 
-BENCHMARKS = ("math500", "amc23", "aime", "aime25", "olympiadbench", "minerva")
 # Load the standalone grader without importing the older verl training stack.
 GRADER = Path(__file__).resolve().parents[2] / "verl/utils/reward_score/entropy_math/__init__.py"
 compute_score = runpy.run_path(str(GRADER))["compute_score"]
@@ -189,10 +189,15 @@ def train(args, model, tokenizer, benchmarks, device, dtype, resume):
     profile = MODEL_PROFILES["Gemma4-E2B-IT" if model.config.hidden_size == 1536 else "Gemma4-E4B-IT"]
     start_tau = profile["tau_s_start"] if args.start_tau is None else args.start_tau
     prompts = list(questions(args.train_file, tokenizer, training=True))
-    train_hash = sha256(args.train_file.read_bytes()).hexdigest()
-    recipe = (args.model, args.seed, start_tau, args.max_tokens, train_hash, world, device.type)
+    recipe = dict(
+        model=args.model, seed=args.seed, start_tau=start_tau, schedule=profile, max_tokens=args.max_tokens,
+        train=data_digest(args.train_file), world=world, device=device.type, interval=args.interval,
+        evaluation={name: data_digest(args.data / "benchmarks" / f"{name}.parquet") for name in benchmarks},
+    )
     if resume and resume["recipe"] != recipe:
-        raise ValueError("Resume with the original model, sampler, questions and world size")
+        raise ValueError("Training or evaluation settings changed. Use a new RUN_ID or restore the settings.")
+    if resume and args.steps < resume["step"]:
+        raise ValueError(f"TOTAL_STEPS is below the saved round {resume['step']}. Use a new RUN_ID for a shorter run.")
     generator = torch.Generator().manual_seed(args.seed)
     # The original three epochs each drop their final incomplete batch.
     usable = len(prompts) // 128 * 128
@@ -226,7 +231,7 @@ def train(args, model, tokenizer, benchmarks, device, dtype, resume):
         del cpu_rng, gpu_rng
     for step in range(max(1, first), args.steps + 1):
         if step > first:
-            tau = compute_source_temperature(step, start_tau, 1.0, profile["anneal_steps"])
+            tau = compute_source_temperature(step, start_tau, profile["tau_s_end"], profile["anneal_steps"])
             batch = [prompts[i] for i in order[(step - 1) * 128:step * 128]]
             local = sample(model, tokenizer, batch[rank::world], tau, args.max_tokens)
             shards = [None] * world
@@ -244,8 +249,11 @@ def train(args, model, tokenizer, benchmarks, device, dtype, resume):
                 continue
             progress = dict(step=step, recipe=recipe, order=order, scores=scores)
             checkpoint(model, tokenizer, optimizer, args.output, progress)
+        elif step < args.steps and step % args.interval:
+            # An earlier off-schedule endpoint is no longer a selection candidate.
+            continue
         path = args.output / f"global_step_{step}"
-        if (path / "metrics.json").exists():
+        if step == first and (path / "metrics.json").is_file():
             scores[step] = json.loads((path / "metrics.json").read_text())["avg"]
         else:
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):

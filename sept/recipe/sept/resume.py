@@ -1,8 +1,48 @@
-"""Decide whether to repeat the validation at the start of a SePT run."""
+"""Keep the training recipe and completed evaluations consistent on resume."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import mkdtemp
+
+
+def data_digest(path):
+    digest = sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_run_recipe(config):
+    """Allow longer runs and logging changes without mixing experiments under one RUN_ID."""
+    trainer, data = config["trainer"], config["data"]
+    if trainer.get("val_only") or trainer.get("resume_mode") != "auto":
+        return
+    policy = config["actor_rollout_ref"]
+    recipe = {
+        "model": policy["model"]["path"],
+        "data": data,
+        "actor": policy["actor"],
+        "sampling": policy["rollout"],
+        "scorer": config.get("custom_reward_function"),
+    }
+    for key in ("balance_batch", "freeze_generator", "enable_train_temperature", "nnodes", "n_gpus_per_node", "test_freq"):
+        recipe[key] = trainer.get(key)
+    for key in ("train_files", "val_files"):
+        paths = data[key] if isinstance(data[key], list) else [data[key]]
+        recipe[key] = [data_digest(p) if Path(p).is_file() else p for p in paths]
+    path = Path(trainer["default_local_dir"]) / "recipe.json"
+    if path.is_file():
+        old = json.loads(path.read_text())
+        changed = [k for k, value in recipe.items() if old.get(k) != value]
+        if changed:
+            raise ValueError(f"Changed {', '.join(changed)} since {path}. Use a new RUN_ID or restore the settings.")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(recipe, indent=2) + "\n")
+        pending.replace(path)
 
 
 def validation_output_dir(directory, step):
