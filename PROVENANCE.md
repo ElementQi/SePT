@@ -8,7 +8,7 @@ Mengqi Li, Lei Zhao, Anthony Man-Cho So, Ruoyu Sun, and Xiao Li<br>
 
 | File | Source and scope |
 | --- | --- |
-| [SePT.pdf](SePT.pdf) | The authors’ 58-page preprint dated December 31, 2026. Reference [46] replaces a URL with the poster number and [69] omits the publication abbreviation. The text, results, and pagination are otherwise unchanged. |
+| [SePT.pdf](SePT.pdf) | The authors’ 58-page preprint dated December 31, 2026. |
 | [figures/figure1.png](figures/figure1.png) | Both panels of Figure 1 on page 1, rendered with Poppler at 300 DPI, cropped without captions and padded with a 40-pixel white margin. |
 | [README.md](README.md) | Base Model and SePT columns from Table 1. The figure groups models by family. The overall mean weights all 11 models equally. |
 | [`scripts/reproduce_table1.py`](scripts/reproduce_table1.py) | Recomputes Table 1, paired confidence intervals, family means, and the share of the Pass@1 gain from mixed initial outcomes. |
@@ -33,6 +33,10 @@ modification history.
 The [user-prompt variant](sept/data_user_reasoning/) appends ` Please reason step by step, and put your final answer within \boxed{}.` to each question.
 
 The six [benchmark files](sept/data/benchmarks/) contain 1,547 questions before filtering. Table 1 evaluates 1,545 of them, including 673 of the 675 OlympiadBench questions. AMC-23 uses `amc23.parquet`. The additional `amc.parquet` in the user-prompt variant is outside this evaluation.
+
+The [math prompt profiles](sept/recipe/sept/prompt_profiles.py) reproduce the rendered questions used for Qwen, Llama, DeepSeek and Phi. The Llama and DeepSeek base models use the user-only SimpleRLZoo format, including the final newline. In the archived inputs, a data-source suffix selected Math-Verify. The public launcher applies the same verifier by model profile and reads the plain questions from `data/`.
+
+The Gemma4 launcher adds the instruction after filtering plain prompts. See the [Gemma4 guide](sept/GEMMA4.md) for the separate training and evaluation environment.
 
 ## Licensing
 

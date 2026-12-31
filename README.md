@@ -16,7 +16,7 @@ Across **11 models from five families** and **six math benchmarks**, mean single
 
 ## Main Results (Table 1)
 
-After training on DeepScaleR, every model improves its six-benchmark mean at all three sampling budgets. Pass@1 improves on **all 66 model–benchmark pairs**. Questions the initial models solve intermittently account for **78.5% of the Pass@1 gain**.
+After training on DeepScaleR, every model improves its six-benchmark mean at all three sampling budgets. Pass@1 improves on **all 66 model–benchmark pairs**. With 16 attempts, SePT reaches **53.14%** mean Pass@16, exceeding the Base Model’s **52.29%** with 32 attempts. Questions the initial models solve intermittently account for **78.5% of the Pass@1 gain**.
 
 Scores show **Base Model → SePT** in percent. Pass@k estimates the probability of at least one correct answer in *k* attempts. AVG weights the three budgets and six benchmarks equally.
 
@@ -53,7 +53,7 @@ git clone https://github.com/ElementQi/SePT.git
 cd SePT
 conda create -n sept python=3.10 -y
 conda activate sept
-python -m pip install numpy pytest PyYAML
+python -m pip install numpy pytest PyYAML Jinja2
 ```
 
 ### Replay Table 1 on CPU
@@ -73,7 +73,7 @@ The replay identifies questions with mixed outcomes using 16 of the Base Model�
 
 ### GPU training
 
-The reference setup uses Linux, CUDA, and eight NVIDIA GPUs. Install the training stack in the same environment.
+The Qwen, DeepSeek, Llama and Phi examples use Linux, CUDA, eight NVIDIA GPUs and the [reference environment](sept/sept_envs/environment.yaml) with PyTorch 2.6.0 and vLLM 0.8.4. For **Gemma4**, follow the [separate setup and evaluation guide](sept/GEMMA4.md).
 
 ```bash
 python -m pip install 'setuptools<81' wheel
@@ -82,54 +82,72 @@ python -m pip install flash-attn==2.7.4.post1 --no-build-isolation
 python -m pip install -e ./sept --no-deps --no-build-isolation
 ```
 
-The [reference environment](sept/sept_envs/environment.yaml) uses PyTorch 2.6.0 and vLLM 0.8.4. For Gemma4, use a text-only checkpoint and a separate runtime with Gemma4 support.
-
 ## Reproduce Experiments
 
-Set `MODEL_PATH` to a Hugging Face model ID or an absolute model directory. Use `DRY_RUN=1` to preview a command, then omit it to start training.
+### Train, select and evaluate a Table 1 model
+
+The following example uses Qwen2.5-Math-7B. To run another model in the table below, change `MODEL_PATH`. The launcher selects its [prompt, answer verifier and sampling schedule](sept/recipe/sept/core_utils.py) for training and evaluation. Use a fresh `RUN_ID` for each experiment. Reuse it with the same settings to resume an interrupted run.
 
 ```bash
 export MODEL_PATH=Qwen/Qwen2.5-Math-7B
-DRY_RUN=1 bash sept/examples/sept_1e7_dsr.sh
-bash sept/examples/sept_1e7_dsr.sh
+export RUN_ID=qwen-math-dsr
+export OUTPUT_DIR="$PWD/sept/outputs"
+TABLE1_RECIPE=1 DRY_RUN=1 bash sept/examples/sept_1e7_dsr.sh
+TABLE1_RECIPE=1 bash sept/examples/sept_1e7_dsr.sh
 ```
 
-Each SePT round draws 128 responses and takes two AdamW steps of 64 responses each. Equation 2 averages the loss over all response tokens in each optimizer minibatch. The peak learning rate is $10^{-7}$ and the training temperature stays at 1. The sampling temperature $\tau_s$ moves linearly toward 1 over 628 intervals, even when `TOTAL_STEPS` caps training earlier. Launchers log to the console and write to `sept/outputs/` by default.
+Each round samples one response per question for 128 questions and takes two AdamW steps of 64 responses each. The peak learning rate is $10^{-7}$ and $\tau_t=1$. The sampling temperature $\tau_s$ moves linearly toward 1 over 628 intervals, even when `TOTAL_STEPS` caps training earlier.
 
-| Command | Model or experiment | $\tau_s$ |
-| :--- | :--- | :--- |
-| `bash sept/examples/sept_1e7_dsr.sh` | Qwen2.5-Math-7B, DeepSeek-Math-7B-Instruct | 0.6 → 1 |
-| `bash sept/examples/sept_gemma4_dsr.sh` | Gemma4-E4B-IT | 1.5 → 1 |
-| `START_TAU=1.6 bash sept/examples/sept_gemma4_dsr.sh` | Gemma4-E2B-IT | 1.6 → 1 |
-| `bash sept/examples/sept_cooling_09_dsr.sh` | Qwen2.5-7B, Qwen2.5-7B-Instruct, Qwen3-8B-Base, Llama-3.1-8B, Llama-3.1-8B-Instruct, DeepSeek-Math-7B, Phi-4-mini-Instruct | 0.9 → 1 |
-| `bash sept/examples/sept_em_matched_dsr.sh` | SePT-EM minimizes entropy on the SePT schedule | 0.6 → 1 |
-| `bash sept/examples/sept_frozen_generator_dsr.sh` | Frozen initial weights generate fresh responses each round | 0.6 → 1 |
-| `bash sept/examples/em_1e7_dsr.sh` | EM-FT minimizes entropy at fixed temperature | 1 |
-| `bash sept/examples/grpo_5e7_dsr.sh` | GRPO scores eight responses per question against reference answers | 1 |
-| `bash sept/examples/generate_solutions.sh`<br>`bash sept/examples/offline_train.sh` | Offline SePT generates a fixed set of responses, then fits a fresh model | 0.6 |
-| `bash sept/examples/base_model_sweep.sh` | Sweep evaluation temperatures for the initial weights | — |
-| `bash sept/examples/trained_model_sweep.sh` | Set `CKPT_PATH` to the selected `global_step_N/actor` directory | — |
+> **Reminder**
+>
+> For Table 1, the earlier verl backend averages microbatch token means for Qwen, DeepSeek, Llama and Phi (`TABLE1_RECIPE=1`), while the newer backend used for Gemma4 computes one token mean per optimizer update.
 
-For offline SePT, run both commands in order with the same `OUTPUT_DIR` and `TAU`. The generated Parquet file contains `prompt` and `response` strings. Validation uses the training pairs unless you set `VAL_FILE` to a held-out file.
+| Model ID | Starting $\tau_s$ | Instruction | Answer |
+| :--- | :---: | :--- | :--- |
+| `Qwen/Qwen2.5-Math-7B` | 0.6 | System | Boxed |
+| `deepseek-ai/deepseek-math-7b-instruct` | 0.6 | System | Boxed |
+| `Qwen/Qwen2.5-7B` | 0.9 | System | Boxed |
+| `Qwen/Qwen2.5-7B-Instruct` | 0.9 | User | Boxed |
+| `Qwen/Qwen3-8B-Base` | 0.9 | User | Boxed |
+| `microsoft/Phi-4-mini-instruct` | 0.9 | User | Boxed |
+| `meta-llama/Llama-3.1-8B-Instruct` | 0.9 | System | Boxed |
+| `meta-llama/Llama-3.1-8B` | 0.9 | User, SimpleRLZoo | Unrestricted |
+| `deepseek-ai/deepseek-math-7b-base` | 0.9 | User, SimpleRLZoo | Unrestricted |
 
-### Matching Table 1
+The launchers recognize the final directory name of each model ID. For renamed checkpoints, set `MODEL_PROFILE` to the Table 1 model name, for example `MODEL_PROFILE=DeepSeek-Math-7B`. Unrecognized names use the tokenizer's own template and default boxed verification. Use `MODEL_PROFILE=none` for a custom setup.
 
-Keep prompts and scoring fixed for each model pair. Configure the tokenizer’s chat template, including any system instruction, to match the [model profile](sept/recipe/sept/core_utils.py). The launchers resolve data paths relative to `sept/`.
+Boxed scoring checks the last `\boxed{}` expression. For the two unrestricted models, the [SimpleRLZoo template](sept/recipe/sept/prompt_profiles.py) formats the plain question and [Math-Verify](sept/recipe/sept/math_scoring.py) extracts the answer from the full response. The same rules apply during checkpoint selection and both evaluation sweeps. The original tokenizer files stay unchanged.
 
-| Reasoning instruction | Data setting | Models |
-| :--- | :--- | :--- |
-| User message, boxed answer | `DATA_DIR=data_user_reasoning` | Both Gemma4 models, Qwen2.5-7B-Instruct, Qwen3-8B-Base, Phi-4-mini-Instruct |
-| System message, boxed answer | `DATA_DIR=data` | Qwen2.5-7B, Qwen2.5-Math-7B, Llama-3.1-8B-Instruct, DeepSeek-Math-7B-Instruct |
-| User message, unrestricted answer | `DATA_DIR=data` | Llama-3.1-8B, DeepSeek-Math-7B |
+**Checkpoint selection.** Train for three epochs. Among checkpoints evaluated every 50 rounds from round 50 through 900, select the highest six-benchmark AVG. Selection uses 32 responses per question, $\tau_{\mathrm{eval}}=1$, full-vocabulary sampling and a 3,072-token response limit. The selector reads the saved validation metrics and excludes any later evaluations.
 
-Select the checkpoint with the highest six-benchmark AVG using full-vocabulary sampling at 3,072 tokens. Both Gemma4 models peaked at round 150. For final evaluation, use **32 responses per question** and prefix both sweep commands with the same settings.
+```bash
+run="$OUTPUT_DIR/sept_1e7_dsr-$RUN_ID"
+CKPT_PATH=$(python sept/recipe/sept/select_checkpoint.py "$run")
+export CKPT_PATH
+START_TAU=1 END_TAU=1 bash sept/examples/base_model_sweep.sh
+START_TAU=1 END_TAU=1 bash sept/examples/trained_model_sweep.sh
+```
 
-| Models | Evaluation settings |
+These commands evaluate the initial and selected weights with matching settings. The **Base Model** uses the initial weights at temperature 1. For the separate **Baseline**, sweep the initial weights over temperatures spaced by 0.1 and choose the highest AVG. Use a fresh run ID for each additional sweep.
+
+### Gemma4
+
+The [Gemma4 launcher](sept/GEMMA4.md) loads the text weights directly and appends the boxed-answer instruction to each user question. Sampling starts at 1.5 for E4B-IT and 1.6 for E2B-IT. Both models peaked at round 150 with checks every 25 rounds. Final evaluation uses 32 draws at temperature 1, top-p 0.95, top-k 64, up to 6,144 tokens and seed 42. The public example uses Transformers generation. The paper used vLLM.
+
+### Controls and additional launchers
+
+Run these examples with the matching model and a new run ID.
+
+| Command | Experiment |
 | :--- | :--- |
-| Gemma4 | `START_TAU=1 END_TAU=1 MAX_TOKENS=6144 TOP_P=0.95 TOP_K=64` |
-| Qwen, Llama, DeepSeek, Phi | `START_TAU=1 END_TAU=1 MAX_TOKENS=3072 TOP_P=1 TOP_K=-1` |
+| `bash sept/examples/sept_cooling_09_dsr.sh` | Set the starting sampling temperature to 0.9 |
+| `bash sept/examples/sept_em_matched_dsr.sh` | SePT-EM minimizes entropy on the SePT schedule |
+| `bash sept/examples/sept_frozen_generator_dsr.sh` | Frozen initial weights generate fresh responses each round |
+| `bash sept/examples/em_1e7_dsr.sh` | EM-FT minimizes entropy at fixed temperature |
+| `bash sept/examples/grpo_5e7_dsr.sh` | GRPO scores eight responses per question against reference answers |
+| `bash sept/examples/generate_solutions.sh`<br>`bash sept/examples/offline_train.sh` | Offline SePT generates a fixed set of responses, then fits a fresh model |
 
-The **Base Model** uses the initial weights at temperature 1. The paper’s separate **Baseline** uses the initial weights at the temperature that maximizes AVG in the sweep.
+For offline SePT, run both commands in order with the same `OUTPUT_DIR` and `TAU`. The generated Parquet file contains `prompt` and `response` strings. Validation uses the training pairs unless you set `VAL_FILE` to a held-out file. Relative paths in the launchers resolve from `sept/`.
 
 ## Datasets, Code Structure & Provenance
 
