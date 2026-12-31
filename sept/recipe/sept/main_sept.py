@@ -18,7 +18,29 @@ import hydra
 import ray
 
 from recipe.sept.sept_trainer import RaySePTTrainer
-from verl.trainer.ppo.reward import load_reward_manager
+
+
+def _reward_functions(config, tokenizer):
+    """Keep training reward logging optional and defer scoring until validation runs."""
+    def make_manager():
+        from verl.trainer.ppo.reward import load_reward_manager
+
+        return load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {}))
+
+    training = make_manager() if config.trainer.get("enable_train_reward", False) else None
+    if not config.trainer.get("val_before_train", True) and config.trainer.test_freq <= 0:
+        return training, None
+
+    validation = None
+
+    def score_validation(batch, **kwargs):
+        nonlocal validation
+        if validation is None:
+            validation = make_manager()
+        return validation(batch, **kwargs)
+
+    return training, score_validation
+
 
 @hydra.main(config_path="config", config_name="sept_trainer", version_base=None)
 def main(config):
@@ -107,8 +129,7 @@ class TaskRunner:
             role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
             mapping[Role.RefPolicy] = global_pool_id
 
-        reward_fn = load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})) # this is only for logging metrics, not for training
-        val_reward_fn = load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {}))
+        reward_fn, val_reward_fn = _reward_functions(config, tokenizer)
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
         from verl.utils.dataset.rl_dataset import collate_fn

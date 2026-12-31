@@ -16,11 +16,13 @@
 import logging
 import os
 
+import torch
 from omegaconf import open_dict
 
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.debug import log_gpu_memory_usage
+from verl.utils.device import get_torch_device
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.fs import copy_to_local
 from verl.utils.fsdp_utils import fsdp_version, offload_fsdp_model_to_cpu, offload_fsdp_optimizer
@@ -29,6 +31,49 @@ from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+class _FrozenGenerator:
+    """Reuse the step-zero vLLM weights between training rollouts."""
+
+    def __init__(self, manager, validation_enabled):
+        self.manager = manager
+        self.preprocess_data = manager.preprocess_data
+        self.postprocess_data = manager.postprocess_data
+        self.validate = False
+        self.restore = False
+        # Initialize even a dummy-loaded engine before the student resumes or updates.
+        with manager:
+            if validation_enabled:
+                # Validation loads the student, so save the local shard for the next rollout.
+                self.initial = {k: v.to("cpu", copy=True) for k, v in manager.model_runner.model.state_dict().items()}
+
+    @property
+    def timing(self):
+        return self.manager.timing
+
+    def __enter__(self):
+        manager = self.manager
+        if self.validate:
+            self.restore = True
+            return manager.__enter__()
+
+        # Level-one sleep preserves weights. Switch RNG streams without syncing the actor.
+        manager.timing = {}
+        device = get_torch_device()
+        device.empty_cache()
+        manager.inference_engine.wake_up()
+        if self.restore:
+            with torch.inference_mode():
+                manager.model_runner.model.load_state_dict(self.initial)
+            self.restore = False
+        if manager.device_mesh is not None:
+            manager.torch_random_states = device.get_rng_state()
+            device.set_rng_state(manager.gen_random_states)
+
+    def __exit__(self, *exc):
+        return self.manager.__exit__(*exc)
+
 
 class SePTRolloutRefWorker(ActorRolloutRefWorker):
     """
@@ -39,6 +84,19 @@ class SePTRolloutRefWorker(ActorRolloutRefWorker):
         there is no:
         - _is_ref
     """
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def freeze_generator(self, validation_enabled):
+        manager = self.rollout_sharding_manager
+        if self._is_lora or not hasattr(manager.inference_engine, "wake_up"):
+            raise ValueError("freeze_generator requires full weights and vLLM with sleep support")
+        self.rollout_sharding_manager = _FrozenGenerator(manager, validation_enabled)
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def generate_sequences(self, prompts):
+        if isinstance(self.rollout_sharding_manager, _FrozenGenerator):
+            self.rollout_sharding_manager.validate = prompts.meta_info.get("validate", False)
+        return super().generate_sequences(prompts)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
@@ -102,6 +160,8 @@ class SePTRolloutRefWorker(ActorRolloutRefWorker):
                 self.config.actor.use_remove_padding = use_remove_padding
                 self.config.actor.use_fused_kernels = use_fused_kernels
             self.actor = DataParallelPPOActor(config=self.config.actor, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer)
+            if self.ulysses_device_mesh is not None:
+                self.actor.dp_group = self.ulysses_device_mesh["dp"].get_group()
 
         if self._is_rollout:
             self.rollout, self.rollout_sharding_manager = self._build_rollout(trust_remote_code=self.config.model.get("trust_remote_code", False))

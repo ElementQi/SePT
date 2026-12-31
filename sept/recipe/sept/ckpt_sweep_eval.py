@@ -30,7 +30,7 @@ from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
-from .tau_sweep import _load_model_path_from_hydra, _load_tokenizer_with_fallback, _validate, create_rl_dataset
+from .tau_sweep import _apply_eval_sampler, _load_model_path_from_hydra, _load_tokenizer_with_fallback, _validate, create_rl_dataset
 
 os.environ["NCCL_DEBUG"] = "WARN"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
@@ -55,6 +55,7 @@ def run_generation(config) -> None:
 @ray.remote(num_cpus=1)
 class TaskRunner:
     def run(self, config):
+        _apply_eval_sampler(config)
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 
@@ -134,15 +135,13 @@ class TaskRunner:
         # current behavior as the default.
         eval_gen_cfg = config.eval.get("generation", {})
         temperature = eval_gen_cfg.get("temperature", 1.0)
-        top_p = eval_gen_cfg.get("top_p", config.rollout.top_p)
-        top_k = eval_gen_cfg.get("top_k", config.rollout.top_k)
         do_sample = eval_gen_cfg.get("do_sample", True)
 
         val_gen_kwargs = OmegaConf.create(
             {
                 "temperature": temperature,
-                "top_p": top_p,
-                "top_k": top_k,
+                "top_p": config.rollout.top_p,
+                "top_k": config.rollout.top_k,
                 "do_sample": do_sample,
             }
         )

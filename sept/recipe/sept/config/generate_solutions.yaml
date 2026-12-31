@@ -1,10 +1,9 @@
 data:
-  path: ~/data/deepscaler/train.parquet
+  path: data/deepscaler/train.parquet
   prompt_key: prompt
   n_samples: 1
   # Directory where one parquet file per temperature will be written.
-  # Each file is named solutions_tau{T}.parquet and contains the original
-  # dataset columns plus a `solution` column.
+  # Each solutions_tau{T}.parquet contains prompt and response strings for SFT.
   output_dir: ./generated_solutions
   batch_size: null
   dataloader_num_workers: 4
@@ -14,7 +13,7 @@ data:
   image_key: images
   video_key: videos
   return_raw_input_ids: False
-  return_raw_chat: False
+  return_raw_chat: True  # Preserve the user text before chat templating.
   return_full_prompt: False
   tokenizer: null
   use_shm: False
