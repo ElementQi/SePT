@@ -102,7 +102,10 @@ Each round samples one response per question for 128 questions and takes two Ada
 
 > **Reminder**
 >
-> For Table 1, the earlier verl backend averages microbatch token means for Qwen, DeepSeek, Llama and Phi (`TABLE1_RECIPE=1`), while the newer backend used for Gemma4 computes one token mean per optimizer update.
+> - **Online SePT.** For Table 1, the earlier verl backend averages microbatch token means for Qwen, DeepSeek, Llama and Phi (`TABLE1_RECIPE=1`), while the newer Gemma4 backend computes one token mean per optimizer update.
+> - **Resuming training.** The bundled verl restores the training RNG state but restarts [vLLM’s sampling stream](sept/verl/workers/sharding_manager/fsdp_vllm.py#L86-L95). Samples can differ after a restart.
+> - **Offline SePT.** The [bundled SFT trainer](sept/verl/trainer/fsdp_sft_trainer.py#L378-L401) sums microbatch gradients and averages the logged loss. Changing the number of microbatches per update can affect gradient clipping. [verl v0.10.0](https://github.com/verl-project/verl/blob/v0.10.0/verl/workers/utils/losses.py#L28-L54) normalizes by the batch token count.
+> - **Temperature sweeps.** For long generations, reduce `BATCH_SIZE` (questions per batch) while keeping `N_SAMPLES=32`. Set `END_TAU` to match Appendix C.6.
 
 | Model ID | Starting $\tau_s$ | Instruction | Answer |
 | :--- | :---: | :--- | :--- |
