@@ -16,15 +16,19 @@
 
 import uuid
 import math
+from collections import deque
 from pprint import pprint
 from typing import Optional, Type
 
 import numpy as np
 import torch
 from omegaconf import OmegaConf
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, RandomSampler, Sampler
 from tqdm import tqdm
 
+from recipe.sept.core_utils import compute_source_temperature
+from recipe.sept.resume import should_validate_on_start, validation_output_dir
+from recipe.sept.select_checkpoint import save_validation_metrics
 from verl import DataProto
 from verl.single_controller.base import Worker
 from verl.single_controller.ray import RayWorkerGroup
@@ -40,6 +44,19 @@ from verl.utils.metric import (
 from verl.utils.tracking import ValidationGenerationsLogger
 
 WorkerType = Type[Worker]
+
+
+def _annealing_horizon(schedule, total_steps, total_epochs):
+    steps = schedule.get("anneal_steps")
+    if steps is None:
+        steps = schedule.get("steps")
+    if steps is None:
+        # Preserve the original budget-based schedule for epoch-only configurations.
+        steps_per_epoch = max(1, total_steps // max(1, total_epochs))
+        steps = int(schedule.get("epochs", 2)) * steps_per_epoch
+    if not isinstance(steps, int) or steps < 1:
+        raise ValueError("anneal_steps must be a positive integer")
+    return steps
 
 
 class RaySePTTrainer(RayPPOTrainer):
@@ -91,6 +108,14 @@ class RaySePTTrainer(RayPPOTrainer):
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
+    def _validate(self):
+        trainer = self.config.trainer
+        if trainer.get("val_only") and trainer.get("validation_data_dir"):
+            trainer.validation_data_dir = validation_output_dir(trainer.validation_data_dir, self.global_steps)
+        metrics = super()._validate()
+        save_validation_metrics(trainer.get("validation_data_dir"), self.global_steps, metrics)
+        return metrics
+
     def fit(self):
         """
         The training loop of SePT.
@@ -109,18 +134,46 @@ class RaySePTTrainer(RayPPOTrainer):
 
         self.global_steps = 0
 
-        # load checkpoint before doing anything
+        rollout = self.config.actor_rollout_ref.rollout
+        schedule = rollout.get("tau_s_annealing", {})
+        if schedule.get("enable", False):
+            start_tau = float(schedule.get("start_tau", 0.3))
+            end_tau = float(schedule.get("end_tau", 0.6))
+            anneal_mode = schedule.get("mode", "linear").lower()
+            if anneal_mode not in {"linear", "cosine"}:
+                raise ValueError(f"Unsupported tau_s annealing mode: {anneal_mode}")
+            anneal_steps = _annealing_horizon(schedule, self.total_training_steps, self.config.trainer.total_epochs)
+
+        if self.config.trainer.get("freeze_generator", False):
+            if rollout.name != "vllm" or self.async_rollout_mode:
+                raise ValueError("freeze_generator requires synchronous vLLM rollout")
+            # Capture the initial generator before resuming the student checkpoint.
+            self.actor_rollout_wg.freeze_generator(validation_enabled=self.val_reward_fn is not None)
+
         self._load_checkpoint()
 
-        # perform validation before training
-        # currently, we only support validation using the reward_function.
-        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+        trainer = self.config.trainer
+        val_only = trainer.get("val_only", False)
+        if not val_only and self.global_steps >= self.total_training_steps:
+            return
+        if self.val_reward_fn is not None and should_validate_on_start(
+            trainer, self.global_steps, len(self.val_dataset) * rollout.val_kwargs.n
+        ):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
-                return
+        if val_only:
+            return
+
+        # StatefulDataLoader skips samples within the saved epoch. Replay only
+        # earlier permutations to restore RandomSampler's private generator.
+        # The last batch of an epoch is saved before the iterator is exhausted.
+        start_epoch = max(0, (self.global_steps - 1) // len(self.train_dataloader))
+        sampler = self.train_dataloader.sampler
+        if type(sampler) is RandomSampler and sampler.generator is not None:
+            for _ in range(start_epoch):
+                deque(sampler, maxlen=0)
 
         # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
@@ -129,7 +182,7 @@ class RaySePTTrainer(RayPPOTrainer):
         self.global_steps += 1
         last_val_metrics = None
 
-        for epoch in range(self.config.trainer.total_epochs):
+        for epoch in range(start_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
                 timing_raw = {}
@@ -149,40 +202,19 @@ class RaySePTTrainer(RayPPOTrainer):
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
 
-                # anneal tau_s if needed
-                current_tau_s = self.config.actor_rollout_ref.rollout.temperature
-                anneal_config = self.config.actor_rollout_ref.rollout.get("tau_s_annealing", {})
-
-                if anneal_config.get("enable", False):
-                    start_tau = float(anneal_config.get("start_tau", 0.3))
-                    end_tau = float(anneal_config.get("end_tau", 0.6))
-                    anneal_epochs = int(anneal_config.get("epochs", 2))
-                    anneal_mode = str(anneal_config.get("mode", "linear")).lower()
-
-                    # Optional: allow overriding the number of steps directly
-                    total_anneal_steps = anneal_config.get("steps")
-                    if total_anneal_steps is None:
-                        steps_per_epoch = max(1, self.total_training_steps // max(1, self.config.trainer.total_epochs))
-                        total_anneal_steps = max(1, anneal_epochs * steps_per_epoch)
-
-                    current_step = max(0, self.global_steps - 1)  # zero-based
-                    if current_step < total_anneal_steps:
-                        progress = current_step / total_anneal_steps  # in [0, 1)
-                        if anneal_mode == "linear":
-                            # Linear: start -> end at a constant rate
-                            current_tau_s = start_tau + (end_tau - start_tau) * progress
-                        else:
-                            # Cosine: smooth start -> end
-                            cosine_value = 0.5 * (1 + math.cos(math.pi * progress))
-                            current_tau_s = end_tau - (end_tau - start_tau) * cosine_value
+                current_tau_s = rollout.temperature
+                if schedule.get("enable", False):
+                    progress = min(1.0, (self.global_steps - 1) / anneal_steps)
+                    if anneal_mode == "linear":
+                        current_tau_s = compute_source_temperature(self.global_steps, start_tau, end_tau, anneal_steps)
                     else:
-                        current_tau_s = end_tau
+                        cosine_value = 0.5 * (1 + math.cos(math.pi * progress))
+                        current_tau_s = end_tau - (end_tau - start_tau) * cosine_value
 
-                    # Update the temperature for the rollout
                     gen_batch.meta_info["temperature"] = current_tau_s
                     gen_batch.meta_info["taus_anneal"] = True
                     metrics["train/current_tau_s"] = float(current_tau_s)
-                    metrics["train/taus_anneal_progress"] = min(1.0, current_step / total_anneal_steps)
+                    metrics["train/taus_anneal_progress"] = progress
 
                 is_last_step = self.global_steps >= self.total_training_steps
 

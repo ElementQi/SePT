@@ -16,9 +16,38 @@ import os
 
 import hydra
 import ray
+from omegaconf import OmegaConf
 
+from recipe.sept.math_scoring import apply_math_profile
+from recipe.sept.resume import check_run_recipe
 from recipe.sept.sept_trainer import RaySePTTrainer
-from verl.trainer.ppo.reward import load_reward_manager
+
+
+def _reward_functions(config, tokenizer):
+    """Keep training reward logging optional and defer scoring until validation runs."""
+    def make_manager():
+        from verl.trainer.ppo.reward import load_reward_manager
+
+        return load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {}))
+
+    training = make_manager() if config.trainer.get("enable_train_reward", False) else None
+    if not (
+        config.trainer.get("val_only", False)
+        or config.trainer.get("val_before_train", True)
+        or config.trainer.test_freq > 0
+    ):
+        return training, None
+
+    validation = None
+
+    def score_validation(batch, **kwargs):
+        nonlocal validation
+        if validation is None:
+            validation = make_manager()
+        return validation(batch, **kwargs)
+
+    return training, score_validation
+
 
 @hydra.main(config_path="config", config_name="sept_trainer", version_base=None)
 def main(config):
@@ -26,6 +55,7 @@ def main(config):
 
 
 def run_ppo(config) -> None:
+    check_run_recipe(OmegaConf.to_container(config, resolve=True))
     # isolation, will solve in the future
     os.environ["ENSURE_CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     if not ray.is_initialized():
@@ -53,8 +83,6 @@ class TaskRunner:
         # print initial config
         from pprint import pprint
 
-        from omegaconf import OmegaConf
-
         from verl.utils.fs import copy_to_local
 
         pprint(OmegaConf.to_container(config, resolve=True))
@@ -69,13 +97,16 @@ class TaskRunner:
         trust_remote_code = config.data.get("trust_remote_code", False)
         tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         processor = hf_processor(local_path, use_fast=True)  # used for multimodal LLM, could be none
+        if processor is not None and config.data.get("model_profile"):
+            raise ValueError("Math prompt profiles require a text-only checkpoint")
+        apply_math_profile(config, tokenizer)
 
         # define worker classes
         if config.actor_rollout_ref.actor.strategy in ["fsdp", "fsdp2"]:
             assert config.actor_rollout_ref.actor.strategy == config.critic.strategy
             from recipe.sept.fsdp_workers import SePTRolloutRefWorker
-            from verl.workers.fsdp_workers import ActorRolloutRefWorker
             from verl.single_controller.ray import RayWorkerGroup
+            from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
             ray_worker_group_cls = RayWorkerGroup
 
@@ -107,8 +138,7 @@ class TaskRunner:
             role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
             mapping[Role.RefPolicy] = global_pool_id
 
-        reward_fn = load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})) # this is only for logging metrics, not for training
-        val_reward_fn = load_reward_manager(config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {}))
+        reward_fn, val_reward_fn = _reward_functions(config, tokenizer)
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
         from verl.utils.dataset.rl_dataset import collate_fn

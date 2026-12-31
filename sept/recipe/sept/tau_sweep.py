@@ -33,6 +33,8 @@ from pprint import pprint
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from recipe.sept.core_utils import build_temperature_grid
+from recipe.sept.math_scoring import apply_math_profile
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
@@ -63,9 +65,34 @@ def run_generation(config) -> None:
 
     runner = TaskRunner.remote()
     ray.get(runner.run.remote(config))
+
+
+def _apply_eval_sampler(config):
+    """Set the response budget before vLLM sizes its context, padding and sampler."""
+    rollout = config.rollout
+    generation = config.eval.get("generation") or {}
+    for key in ("top_p", "top_k", "max_new_tokens"):
+        value = config.eval.get(key)
+        if value is None:
+            value = generation.get(key)  # Legacy checkpoint sweep overrides.
+        if value is not None:
+            rollout["response_length" if key == "max_new_tokens" else key] = value
+
+    if not 0 < rollout.top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    if not isinstance(rollout.top_k, int) or rollout.top_k < -1:
+        raise ValueError("top_k must be -1 or a nonnegative integer")
+    if not isinstance(rollout.response_length, int) or rollout.response_length < 1:
+        raise ValueError("max_new_tokens must be a positive integer")
+    if rollout.get("max_model_len") and rollout.max_model_len < rollout.prompt_length + rollout.response_length:
+        raise ValueError("rollout.max_model_len must accommodate both the prompt and the requested response")
+
+
 @ray.remote(num_cpus=1)
 class TaskRunner:
     def run(self, config):
+        _apply_eval_sampler(config)
+        tau_values = _resolve_tau_values(config.eval)
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
 
@@ -78,6 +105,7 @@ class TaskRunner:
         else:
             local_path = copy_to_local(config.model.path, use_shm=config.model.get("use_shm", False))
             tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+        apply_math_profile(config, tokenizer)
 
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(ActorRolloutRefWorker), config=config, role="rollout")
         resource_pool = RayResourcePool(process_on_nodes=[config.trainer.n_gpus_per_node] * config.trainer.nnodes, use_gpu=True, max_colocate_count=1)
@@ -120,7 +148,6 @@ class TaskRunner:
             config=OmegaConf.to_container(config, resolve=True),
         )
 
-        tau_values = _resolve_tau_values(config.eval)
         for global_step, tau_eval in enumerate(tau_values):
             do_sample = tau_eval > 0.0
             val_gen_kwargs = OmegaConf.create(
@@ -472,24 +499,18 @@ def _load_tokenizer_with_fallback(config, run_dir: str, first_ckpt_path: str = N
 
 def _resolve_tau_values(eval_config) -> list[float]:
     tau_values = eval_config.get("taus")
+    tau_range = eval_config.get("tau_range") or {}
+    grid = [tau_range.get(key) for key in ("start", "end", "step")]
+    if any(value is not None for value in grid):
+        if None in grid:
+            raise ValueError("Provide all of eval.tau_range.{start,end,step}")
+        if tau_values:
+            raise ValueError("Specify only one of eval.taus and eval.tau_range")
+        return build_temperature_grid(*grid)
     if tau_values:
         return [float(value) for value in tau_values]
+    return [0.0]
 
-    tau_range = eval_config.get("tau_range")
-    if tau_range and tau_range.get("start") is not None:
-        start = float(tau_range.start)
-        end = float(tau_range.end)
-        step = float(tau_range.step)
-        if step <= 0:
-            raise ValueError("eval.tau_range.step must be > 0")
-        if end < start:
-            raise ValueError("eval.tau_range.end must be >= eval.tau_range.start when step > 0")
-        num_steps = int((end - start) / step) + 1
-        values = [round(start + i * step, 10) for i in range(num_steps)]
-        return values
-
-
-    raise ValueError("Provide eval.taus or eval.tau_range.{start,end,step}.")
 
 if __name__ == "__main__":
     main()

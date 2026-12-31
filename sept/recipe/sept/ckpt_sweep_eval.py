@@ -24,13 +24,15 @@ import ray
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from recipe.sept.math_scoring import apply_math_profile
+from recipe.sept.select_checkpoint import has_fsdp_weights
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.trainer.ppo.reward import load_reward_manager
 from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
-from .tau_sweep import _load_model_path_from_hydra, _load_tokenizer_with_fallback, _validate, create_rl_dataset
+from .tau_sweep import _apply_eval_sampler, _load_model_path_from_hydra, _load_tokenizer_with_fallback, _validate, create_rl_dataset
 
 os.environ["NCCL_DEBUG"] = "WARN"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
@@ -55,6 +57,7 @@ def run_generation(config) -> None:
 @ray.remote(num_cpus=1)
 class TaskRunner:
     def run(self, config):
+        _apply_eval_sampler(config)
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 
@@ -70,6 +73,7 @@ class TaskRunner:
         
         # Load tokenizer with fallback options including checkpoint directories
         tokenizer = _load_tokenizer_with_fallback(config, run_dir, first_ckpt_path)
+        apply_math_profile(config, tokenizer)
 
         # Ensure config.model.path points to a valid HuggingFace model directory for initialization
         # (not the FSDP checkpoint directory which contains only sharded .pt files)
@@ -134,15 +138,13 @@ class TaskRunner:
         # current behavior as the default.
         eval_gen_cfg = config.eval.get("generation", {})
         temperature = eval_gen_cfg.get("temperature", 1.0)
-        top_p = eval_gen_cfg.get("top_p", config.rollout.top_p)
-        top_k = eval_gen_cfg.get("top_k", config.rollout.top_k)
         do_sample = eval_gen_cfg.get("do_sample", True)
 
         val_gen_kwargs = OmegaConf.create(
             {
                 "temperature": temperature,
-                "top_p": top_p,
-                "top_k": top_k,
+                "top_p": config.rollout.top_p,
+                "top_k": config.rollout.top_k,
                 "do_sample": do_sample,
             }
         )
@@ -206,13 +208,9 @@ def _discover_checkpoints(run_dir: str) -> list[tuple[int, str]]:
 
         # For FSDP checkpoints, look for actor subdirectory
         actor_dir = child / "actor"
-        if actor_dir.is_dir():
-            # Validate that this looks like an FSDP checkpoint
-            if _validate_fsdp_checkpoint(actor_dir):
-                ckpts.append((step, str(actor_dir)))
-        elif _looks_like_complete_ckpt(child):
-            # Fallback for checkpoints that don't have actor subdirectory
-            ckpts.append((step, str(child)))
+        actor = actor_dir if actor_dir.is_dir() else child
+        if has_fsdp_weights(actor):
+            ckpts.append((step, str(actor)))
 
     ckpts.sort(key=lambda x: x[0])
     return ckpts
@@ -232,30 +230,6 @@ def _parse_step_from_name(name: str):
     return None
 
 
-def _validate_fsdp_checkpoint(ckpt_dir: Path) -> bool:
-    """
-    Validate that a directory contains FSDP checkpoint shard files.
-    
-    FSDP checkpoints should have files named like:
-    - model_world_size_<N>_rank_<R>.pt (model shards)
-    - config.json (model config)
-    """
-    if not ckpt_dir.is_dir():
-        return False
-    
-    # Check for at least one model shard file
-    has_model_shard = any(
-        f.name.startswith("model_world_size_") and f.name.endswith(".pt")
-        for f in ckpt_dir.iterdir()
-        if f.is_file()
-    )
-    
-    # Check for config.json which should be present for HF-style checkpoints
-    has_config = (ckpt_dir / "config.json").exists()
-    
-    return has_model_shard and has_config
-
-
 def _is_hf_safetensors_checkpoint(ckpt_dir: Path) -> bool:
     """Return True if *ckpt_dir* is a HuggingFace safetensors checkpoint.
 
@@ -263,19 +237,6 @@ def _is_hf_safetensors_checkpoint(ckpt_dir: Path) -> bool:
     ``model.safetensors.index.json`` (multi-shard) in the directory.
     """
     return (ckpt_dir / "model.safetensors.index.json").exists() or (ckpt_dir / "model.safetensors").exists()
-
-
-def _looks_like_complete_ckpt(ckpt_dir: Path) -> bool:
-    # Heuristic: directory has any non-hidden file or nested file.
-    # Broken/incomplete directories are skipped and exceptions are still handled per-ckpt.
-    for item in ckpt_dir.iterdir():
-        if item.name.startswith("."):
-            continue
-        if item.is_file():
-            return True
-        if item.is_dir() and any(not p.name.startswith(".") for p in item.iterdir()):
-            return True
-    return False
 
 
 def _print_summary(rows):

@@ -2,7 +2,8 @@ setuptools<81
 torch==2.6.0
 accelerate
 codetiming
-datasets
+datasets==4.0.0
+fsspec==2025.3.0
 dill
 hydra-core
 numpy
@@ -21,4 +22,5 @@ swanlab
 packaging>=20.0
 uvicorn
 fastapi
-math-verify[antlr4_9_3]
+math-verify[antlr4_9_3]==0.8.0
+latex2sympy2-extended==1.10.2

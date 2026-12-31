@@ -14,10 +14,7 @@
 """
 Generate solutions from a dataset at specified temperatures and save as parquet files.
 
-Each temperature produces a separate parquet file containing the original dataset
-columns plus a `solution` column with the generated text.
-
-Reuses generation infrastructure from tau_sweep.py.
+Each file contains prompt/response pairs for offline SFT and the source metadata.
 """
 
 import os
@@ -42,8 +39,8 @@ from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.fs import copy_to_local
 from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
+from recipe.sept.prompt_profiles import apply_prompt_profile
 from recipe.sept.tau_sweep import (
-    _load_model_path_from_hydra,
     _load_tokenizer_with_fallback,
     _resolve_tau_values,
     create_rl_dataset,
@@ -69,6 +66,8 @@ def run_generation(config) -> None:
 @ray.remote(num_cpus=1)
 class TaskRunner:
     def run(self, config):
+        if not config.data.return_raw_chat:
+            raise ValueError("Offline SFT requires data.return_raw_chat=True to preserve the original prompt")
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 
@@ -82,6 +81,7 @@ class TaskRunner:
             local_path = copy_to_local(config.model.path, use_shm=config.model.get("use_shm", False))
             tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
 
+        apply_prompt_profile(tokenizer, config.data.get("model_profile"))
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(ActorRolloutRefWorker), config=config, role="rollout")
         resource_pool = RayResourcePool(
             process_on_nodes=[config.trainer.n_gpus_per_node] * config.trainer.nnodes,
@@ -141,13 +141,15 @@ class TaskRunner:
             pprint(f"Saved {len(df)} solutions (tau={tau}) to {output_path}")
 
 
-def _generate(config, tokenizer, dataloader, wg, gen_kwargs):
-    """Generate solutions for every sample in the dataloader at the given temperature.
+def _sft_prompt(messages):
+    """SFTDataset applies the chat template to one user string itself."""
+    if len(messages) != 1 or messages[0].get("role") != "user" or not isinstance(messages[0].get("content"), str):
+        raise ValueError("Offline SFT requires one text-only user message per prompt")
+    return messages[0]["content"]
 
-    Returns a list of dicts, each containing the original metadata fields
-    (id, data_source, ability, reward_model) and a ``solution`` field with
-    the generated text.
-    """
+
+def _generate(config, tokenizer, dataloader, wg, gen_kwargs):
+    """Pair each generated response with its original, untemplated user text."""
     rows = []
 
     for batch_data in dataloader:
@@ -160,6 +162,7 @@ def _generate(config, tokenizer, dataloader, wg, gen_kwargs):
 
         # Snapshot the metadata we want to preserve before popping tensors
         ntb = batch.non_tensor_batch
+        prompts = [_sft_prompt(messages) for messages in ntb["raw_prompt"]]
         ids = ntb.get("id", [""] * len(batch))
         data_sources = ntb.get("data_source", ["unknown"] * len(batch))
         abilities = ntb.get("ability", [None] * len(batch))
@@ -170,8 +173,6 @@ def _generate(config, tokenizer, dataloader, wg, gen_kwargs):
         non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
         if "multi_modal_data" in ntb:
             non_tensor_batch_keys_to_pop.append("multi_modal_data")
-        if "raw_prompt" in ntb:
-            non_tensor_batch_keys_to_pop.append("raw_prompt")
         if "tools_kwargs" in ntb:
             non_tensor_batch_keys_to_pop.append("tools_kwargs")
 
@@ -198,14 +199,17 @@ def _generate(config, tokenizer, dataloader, wg, gen_kwargs):
         response_ids = output.batch["responses"]
         solutions = [tokenizer.decode(token_ids, skip_special_tokens=True) for token_ids in response_ids]
 
+        if len(prompts) != len(solutions):
+            raise ValueError("Expected one response per repeated prompt after unpadding")
         for i, solution in enumerate(solutions):
             rows.append(
                 {
+                    "prompt": prompts[i],
+                    "response": solution,
                     "id": ids[i],
                     "data_source": data_sources[i],
                     "ability": abilities[i],
                     "reward_model": reward_models[i],
-                    "solution": solution,
                 }
             )
 

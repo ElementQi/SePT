@@ -9,8 +9,11 @@ defaults:
   - _self_
 
 trainer:
-  enable_train_temperature: false # make tau_t=tau_s or not, default is set them different and tau_t=1
-  enable_train_reward: false # logging training rollout reward or not
+  enable_train_temperature: false  # Set true to match tau_t to tau_s. Otherwise tau_t is 1.
+  enable_train_reward: false  # Optional logging only. Validation uses its own scorer.
+  # Sample from initial weights. Student validation caches the initial shard on CPU.
+  # Requires full-model updates and synchronous vLLM with sleep support.
+  freeze_generator: false
 
 actor_rollout_ref:
   actor:
@@ -19,6 +22,8 @@ actor_rollout_ref:
 
     # Policy objective for SePT updates. Options: cross_entropy, entropy_minimization
     policy_loss_type: cross_entropy
+    # Normalize once per optimizer update or within each local microbatch.
+    token_mean_scope: minibatch
 
     # Coefficient applied to the aggregated entropy loss when entropy minimization is enabled
     entropy_loss_coeff: 1.0
@@ -31,6 +36,9 @@ actor_rollout_ref:
       mode: linear
       start_tau: 0.3
       end_tau: 0.6
+      # Use 628 intervals for two DSR epochs even when total_training_steps is capped.
+      anneal_steps: null
+      steps: null  # Legacy fallback before inferring the horizon from epochs.
       epochs: 2
 
 algorithm:

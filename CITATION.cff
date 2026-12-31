@@ -1,8 +1,13 @@
 cff-version: 1.2.0
-message: "If you use SePT or build on this codebase, please cite the paper below."
-title: "SePT: Self-Evolving Post-Training"
+message: "If you use SePT, please cite the paper A Model Can Help Itself: Reward-Free Self-Training for LLM Reasoning (arXiv:2510.18814)."
+type: software
+title: "SePT: Self-evolving Post-Training"
 repository-code: "https://github.com/ElementQi/SePT"
 license: "Apache-2.0"
+keywords:
+  - SePT
+  - reward-free self-training
+  - LLM reasoning
 authors:
   - family-names: "Li"
     given-names: "Mengqi"
