@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from statistics import fmean
@@ -14,6 +15,19 @@ METRICS = {
     for k, section in ((1, "aux"), (8, "aux"), (32, "core"))
 }
 KEYS = tuple(key for group in METRICS.values() for key in group)
+
+
+def has_fsdp_weights(actor):
+    """A saved actor needs a config and one nonempty model shard per rank."""
+    if not (actor / "config.json").is_file():
+        return False
+    shards = set()
+    for path in actor.glob("model_world_size_*_rank_*.pt"):
+        match = re.fullmatch(r"model_world_size_(\d+)_rank_(\d+)\.pt", path.name)
+        if match and path.is_file() and path.stat().st_size:
+            shards.add(tuple(map(int, match.groups())))
+    world = len(shards)
+    return world > 0 and all((world, rank) in shards for rank in range(world))
 
 
 def save_validation_metrics(directory, step, metrics):
@@ -60,8 +74,13 @@ def main():
     passes = "  ".join(f"Pass@{k} {score:.2%}" for k, score in zip(METRICS, scores))
     print(f"Best round {best} (last candidate {last})  {passes}  AVG {fmean(scores):.2%}", file=sys.stderr)
     actor = run_dir / f"global_step_{best}" / "actor"
-    if not actor.is_dir():
-        parser.error(f"Selected checkpoint is unavailable at {actor}")
+    latest = run_dir / "latest_checkpointed_iteration.txt"
+    if latest.is_file():
+        saved = latest.read_text().strip()
+        if not saved.isdecimal() or best > int(saved):
+            parser.error(f"Round {best} has not finished saving. Resume the run before selecting weights.")
+    if not has_fsdp_weights(actor):
+        parser.error(f"Missing or incomplete FSDP weights at {actor}")
     print(actor)
 
 

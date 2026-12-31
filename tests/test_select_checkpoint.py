@@ -39,6 +39,16 @@ def test_select_checkpoint(tmp_path):
     actor = tmp_path / "global_step_900/actor"
     actor.mkdir(parents=True)
     command = [sys.executable, str(RECIPE / "select_checkpoint.py"), str(tmp_path)]
+    (actor / "config.json").write_text("{}")
+    (actor / "model_world_size_2_rank_0.pt").write_bytes(b"weights")
+    last_shard = actor / "model_world_size_2_rank_1.pt"
+    last_shard.touch()
+    assert "incomplete FSDP" in subprocess.run(command, capture_output=True, text=True).stderr
+    last_shard.write_bytes(b"weights")
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    tracker.write_text("850")
+    assert "not finished saving" in subprocess.run(command, capture_output=True, text=True).stderr
+    tracker.write_text("900")
     result = subprocess.run(command, check=True, capture_output=True, text=True)
     assert result.stdout.strip() == str(actor)
     assert "Pass@1 10.00%  Pass@8 40.00%  Pass@32 75.00%  AVG 41.67%" in result.stderr
