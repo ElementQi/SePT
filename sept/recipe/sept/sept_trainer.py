@@ -16,16 +16,19 @@
 
 import uuid
 import math
+from collections import deque
 from pprint import pprint
 from typing import Optional, Type
 
 import numpy as np
 import torch
 from omegaconf import OmegaConf
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, RandomSampler, Sampler
 from tqdm import tqdm
 
 from recipe.sept.core_utils import compute_source_temperature
+from recipe.sept.resume import should_validate_on_start, validation_output_dir
+from recipe.sept.select_checkpoint import save_validation_metrics
 from verl import DataProto
 from verl.single_controller.base import Worker
 from verl.single_controller.ray import RayWorkerGroup
@@ -105,6 +108,14 @@ class RaySePTTrainer(RayPPOTrainer):
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
+    def _validate(self):
+        trainer = self.config.trainer
+        if trainer.get("val_only") and trainer.get("validation_data_dir"):
+            trainer.validation_data_dir = validation_output_dir(trainer.validation_data_dir, self.global_steps)
+        metrics = super()._validate()
+        save_validation_metrics(trainer.get("validation_data_dir"), self.global_steps, metrics)
+        return metrics
+
     def fit(self):
         """
         The training loop of SePT.
@@ -141,15 +152,28 @@ class RaySePTTrainer(RayPPOTrainer):
 
         self._load_checkpoint()
 
-        # perform validation before training
-        # currently, we only support validation using the reward_function.
-        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+        trainer = self.config.trainer
+        val_only = trainer.get("val_only", False)
+        if not val_only and self.global_steps >= self.total_training_steps:
+            return
+        if self.val_reward_fn is not None and should_validate_on_start(
+            trainer, self.global_steps, len(self.val_dataset) * rollout.val_kwargs.n
+        ):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
-                return
+        if val_only:
+            return
+
+        # StatefulDataLoader skips samples within the saved epoch. Replay only
+        # earlier permutations to restore RandomSampler's private generator.
+        # The last batch of an epoch is saved before the iterator is exhausted.
+        start_epoch = max(0, (self.global_steps - 1) // len(self.train_dataloader))
+        sampler = self.train_dataloader.sampler
+        if type(sampler) is RandomSampler and sampler.generator is not None:
+            for _ in range(start_epoch):
+                deque(sampler, maxlen=0)
 
         # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
@@ -158,7 +182,7 @@ class RaySePTTrainer(RayPPOTrainer):
         self.global_steps += 1
         last_val_metrics = None
 
-        for epoch in range(self.config.trainer.total_epochs):
+        for epoch in range(start_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
                 timing_raw = {}
